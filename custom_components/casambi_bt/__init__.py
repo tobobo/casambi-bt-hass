@@ -24,6 +24,7 @@ from homeassistant.exceptions import (
 )
 from homeassistant.helpers.httpx_client import get_async_client
 
+from . import cache_lock_fix
 from .const import DOMAIN, PLATFORMS
 
 try:
@@ -41,6 +42,10 @@ _BLUEZ: Final = "org.bluez"
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Casambi Bluetooth from a config entry."""
+    # Must run before any cache access; a leaked global lock in CasambiBt is
+    # otherwise unrecoverable short of an HA restart.
+    cache_lock_fix.apply()
+
     api = CasambiApi(hass, entry, entry.data[CONF_ADDRESS], entry.data[CONF_PASSWORD])
     await api.connect()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = api

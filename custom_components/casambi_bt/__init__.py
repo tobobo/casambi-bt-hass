@@ -43,8 +43,11 @@ _BLUEZ: Final = "org.bluez"
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Casambi Bluetooth from a config entry."""
     # Must run before any cache access; a leaked global lock in CasambiBt is
-    # otherwise unrecoverable short of an HA restart.
-    cache_lock_fix.apply()
+    # otherwise unrecoverable short of an HA restart. describe() reads the
+    # library source off disk, so keep it off the event loop.
+    cache_lock_fix.apply(
+        await hass.async_add_executor_job(cache_lock_fix.describe)
+    )
 
     api = CasambiApi(hass, entry, entry.data[CONF_ADDRESS], entry.data[CONF_PASSWORD])
     await api.connect()

@@ -34,20 +34,24 @@ _LOGGER: Final = logging.getLogger(__name__)
 _PATCHED_FLAG: Final = "_casambi_bt_hass_lock_leak_patched"
 
 
-def _library_handles_cancellation() -> bool:
-    """True if the installed CasambiBt already releases the lock on cancel."""
+def describe() -> tuple[bool, str]:
+    """Return (library already handles cancellation, library version).
+
+    Reads the library source and its package metadata, so this touches the
+    filesystem -- run it in an executor, not on the event loop.
+    """
     try:
-        return "except BaseException" in inspect.getsource(_cache.Cache.__aenter__)
+        handled = "except BaseException" in inspect.getsource(_cache.Cache.__aenter__)
     except (OSError, TypeError):
         # No source (compiled/zipped install): assume the guard is still needed.
-        return False
+        handled = False
 
-
-def _library_version() -> str:
     try:
-        return pkg_version("casambi-bt")
+        version = pkg_version("casambi-bt")
     except PackageNotFoundError:
-        return "unknown"
+        version = "unknown"
+
+    return handled, version
 
 
 class _OwnerTrackingLock(asyncio.Lock):
@@ -72,26 +76,31 @@ class _OwnerTrackingLock(asyncio.Lock):
         super().release()
 
 
-def apply() -> None:
-    """Install the guard. Safe to call repeatedly."""
+def apply(description: tuple[bool, str]) -> None:
+    """Install the guard. Safe to call repeatedly.
+
+    Takes the result of describe() so the caller can compute it off the loop.
+    """
     if getattr(_cache, _PATCHED_FLAG, False):
         return
+
+    handled, lib_version = description
 
     # Say so out loud: an active workaround for someone else's bug should not be
     # invisible, and this line is the only way to confirm from the log that the
     # guard is actually running.
-    if _library_handles_cancellation():
+    if handled:
         _LOGGER.info(
             "casambi-bt %s releases the cache lock on cancellation; "
             "installing the guard anyway as a no-op.",
-            _library_version(),
+            lib_version,
         )
     else:
         _LOGGER.warning(
             "casambi-bt %s leaks its global cache lock when a connect is "
             "cancelled, which wedges every later reconnect until Home Assistant "
             "restarts. Installing guard (lkempf/casambi-bt#72).",
-            _library_version(),
+            lib_version,
         )
 
     if _cache._cacheLock.locked():  # noqa: SLF001

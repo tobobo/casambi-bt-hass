@@ -22,7 +22,9 @@ in, the guard here simply never fires.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+from importlib.metadata import PackageNotFoundError, version as pkg_version
 from typing import Any, Final
 
 from CasambiBt import _cache
@@ -30,6 +32,22 @@ from CasambiBt import _cache
 _LOGGER: Final = logging.getLogger(__name__)
 
 _PATCHED_FLAG: Final = "_casambi_bt_hass_lock_leak_patched"
+
+
+def _library_handles_cancellation() -> bool:
+    """True if the installed CasambiBt already releases the lock on cancel."""
+    try:
+        return "except BaseException" in inspect.getsource(_cache.Cache.__aenter__)
+    except (OSError, TypeError):
+        # No source (compiled/zipped install): assume the guard is still needed.
+        return False
+
+
+def _library_version() -> str:
+    try:
+        return pkg_version("casambi-bt")
+    except PackageNotFoundError:
+        return "unknown"
 
 
 class _OwnerTrackingLock(asyncio.Lock):
@@ -58,6 +76,23 @@ def apply() -> None:
     """Install the guard. Safe to call repeatedly."""
     if getattr(_cache, _PATCHED_FLAG, False):
         return
+
+    # Say so out loud: an active workaround for someone else's bug should not be
+    # invisible, and this line is the only way to confirm from the log that the
+    # guard is actually running.
+    if _library_handles_cancellation():
+        _LOGGER.info(
+            "casambi-bt %s releases the cache lock on cancellation; "
+            "installing the guard anyway as a no-op.",
+            _library_version(),
+        )
+    else:
+        _LOGGER.warning(
+            "casambi-bt %s leaks its global cache lock when a connect is "
+            "cancelled, which wedges every later reconnect until Home Assistant "
+            "restarts. Installing guard (lkempf/casambi-bt#72).",
+            _library_version(),
+        )
 
     if _cache._cacheLock.locked():  # noqa: SLF001
         # Nothing legitimate holds this at setup time, so this is a lock already

@@ -4,24 +4,27 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
+from datetime import timedelta
 import logging
 from pathlib import Path
 from typing import Any, Final
 
+from bleak.exc import BleakCharacteristicNotFoundError
 from bleak_retry_connector import close_stale_connections_by_address
 
 from CasambiBt import Casambi, Group, Scene, Unit, UnitControlType
 from CasambiBt.errors import AuthenticationError, BluetoothError, NetworkNotFoundError
 
 from homeassistant.components import bluetooth
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_ADDRESS, CONF_PASSWORD
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
     ConfigEntryNotReady,
 )
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.httpx_client import get_async_client
 
 from . import cache_lock_fix
@@ -39,6 +42,15 @@ _LOGGER: Final = logging.getLogger(__name__)
 
 _BLUEZ: Final = "org.bluez"
 
+# ConfigEntryError is terminal: HA never retries it on its own. Unrecognised
+# setup errors still surface as errors, but reload on this cadence so a one-off
+# failure can't leave the lights unavailable until someone notices.
+_SETUP_ERROR_RETRY: Final = timedelta(minutes=5)
+
+# Kept outside the entry: HA runs an entry's on_unload callbacks as soon as its
+# setup fails, which would cancel the retry before it fires.
+_setup_error_retries: dict[str, CALLBACK_TYPE] = {}
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Casambi Bluetooth from a config entry."""
@@ -49,8 +61,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.async_add_executor_job(cache_lock_fix.describe)
     )
 
+    _cancel_setup_error_retry(entry.entry_id)
+
     api = CasambiApi(hass, entry, entry.data[CONF_ADDRESS], entry.data[CONF_PASSWORD])
-    await api.connect()
+    try:
+        await api.connect()
+    except ConfigEntryError:
+        _schedule_setup_error_retry(hass, entry)
+        raise
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = api
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -69,6 +87,44 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop any pending setup retry for a removed entry."""
+    _cancel_setup_error_retry(entry.entry_id)
+
+
+@callback
+def _schedule_setup_error_retry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    entry_id = entry.entry_id
+
+    @callback
+    def _retry(_now: Any) -> None:
+        _setup_error_retries.pop(entry_id, None)
+        current = hass.config_entries.async_get_entry(entry_id)
+        if (
+            hass.is_stopping
+            or current is None
+            or current.state is not ConfigEntryState.SETUP_ERROR
+        ):
+            return
+        _LOGGER.info("Retrying setup of %s after an unexpected error.", entry.title)
+        hass.config_entries.async_schedule_reload(entry_id)
+
+    _cancel_setup_error_retry(entry_id)
+    _setup_error_retries[entry_id] = async_call_later(
+        hass, _SETUP_ERROR_RETRY, _retry
+    )
+    _LOGGER.warning(
+        "Setup of %s failed unexpectedly; retrying in %s.",
+        entry.title,
+        _SETUP_ERROR_RETRY,
+    )
+
+
+def _cancel_setup_error_retry(entry_id: str) -> None:
+    if cancel := _setup_error_retries.pop(entry_id, None):
+        cancel()
 
 
 def get_cache_dir(hass: HomeAssistant) -> Path:
@@ -257,6 +313,12 @@ class CasambiApi:
             raise ConfigEntryNotReady("Timed out connecting to Casambi") from err
         except BluetoothError as err:
             raise ConfigEntryNotReady("Failed to use bluetooth") from err
+        except BleakCharacteristicNotFoundError as err:
+            # BlueZ occasionally resolves an incomplete service list (seen
+            # missing the auth characteristic); a fresh connect gets it right.
+            raise ConfigEntryNotReady(
+                f"Incomplete GATT services from {self.address}: {err}"
+            ) from err
         except NetworkNotFoundError as err:
             raise ConfigEntryNotReady(
                 f"Network with address {self.address} wasn't found"
